@@ -87,4 +87,4 @@ with st.sidebar:
         st.rerun()
 
 # Main Header
-st.title("Free Creations:
+st.title("Free Creations: AI Image Studio")
