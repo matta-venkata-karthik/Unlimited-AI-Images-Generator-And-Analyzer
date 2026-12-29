@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from pathlib import Path
 
 import streamlit as st
@@ -14,7 +15,6 @@ if str(ROOT_DIR) not in sys.path:
 
 from src.analyzer import ImageAnalysisError, analyze_image
 from src.generator import ImageGenerationError, generate_image
-from src.rate_limiter import SessionRateLimiter
 from src.utils import compute_prompt_hash, image_to_bytes, sanitize_filename
 
 # Page config
@@ -30,9 +30,7 @@ for key in (
     "IMAGE_API_URL",
     "ANALYZER_API_KEY",
     "ANALYZER_API_URL",
-    "MAX_SESSION_CREDITS",
     "COOLDOWN_SECONDS",
-    "UNLIMITED_MODE",
 ):
     if key not in os.environ:
         try:
@@ -41,22 +39,8 @@ for key in (
         except Exception:
             pass
 
-UNLIMITED_MODE = os.getenv("UNLIMITED_MODE", "true").strip().lower() in {
-    "1",
-    "true",
-    "yes",
-    "on",
-}
-MAX_CREDITS = int(os.getenv("MAX_SESSION_CREDITS", "10"))
 COOLDOWN_SECONDS = float(os.getenv("COOLDOWN_SECONDS", "1.0"))
 
-if "unlimited_mode" not in st.session_state:
-    st.session_state.unlimited_mode = UNLIMITED_MODE
-if "rate_limiter" not in st.session_state:
-    st.session_state.rate_limiter = SessionRateLimiter(
-        max_credits=MAX_CREDITS,
-        cooldown_seconds=COOLDOWN_SECONDS,
-    )
 if "generated_image" not in st.session_state:
     st.session_state.generated_image = None
 if "last_prompt" not in st.session_state:
@@ -65,6 +49,8 @@ if "prompt_cache" not in st.session_state:
     st.session_state.prompt_cache = {}
 if "generations_count" not in st.session_state:
     st.session_state.generations_count = 0
+if "last_generation_ts" not in st.session_state:
+    st.session_state.last_generation_ts = 0.0
 
 SIZE_PRESETS = {
     "Instagram Post (1080×1080)": (1080, 1080),
@@ -73,8 +59,6 @@ SIZE_PRESETS = {
     "YouTube / Slide Thumbnail (1280×720)": (1280, 720),
 }
 
-limiter: SessionRateLimiter = st.session_state.rate_limiter
-status = limiter.status("guest")
 has_external_gen_api = bool(
     os.getenv("IMAGE_API_KEY", "").strip() and os.getenv("IMAGE_API_URL", "").strip()
 )
@@ -84,31 +68,14 @@ with st.sidebar:
     st.title("🎨 Free Creations")
     st.caption("AI Image Generator & Analyzer • CSD 3rd Year")
     st.divider()
-
-    st.session_state.unlimited_mode = st.toggle(
-        "Unlimited Mode",
-        value=st.session_state.unlimited_mode,
-        help="Removes session credit caps so generation stays unlimited during demos.",
+    st.metric("Generation Quota", "∞ Unlimited")
+    st.caption(f"Images generated this session: {st.session_state.generations_count}")
+    backend_label = (
+        "External API (subject to provider rate limits)"
+        if has_external_gen_api
+        else "Local Preview (no quota cap)"
     )
-
-    if st.session_state.unlimited_mode:
-        st.metric("Generation Quota", "∞ Unlimited")
-        st.caption(f"Images generated this session: {st.session_state.generations_count}")
-        backend_label = (
-            "External API (subject to provider rate limits)"
-            if has_external_gen_api
-            else "Local Preview (no quota cap)"
-        )
-        st.info(f"Unlimited tier active • {backend_label}. Analysis is always free.")
-    else:
-        st.metric("Session Credits Left", f"{status.remaining} / {status.max_credits}")
-        st.progress(status.remaining / status.max_credits)
-        st.info("Fair-use demo tier: each new generation uses 1 credit. Image analysis is free.")
-        if status.seconds_until_ready > 0:
-            st.caption(f"Cooldown: {status.seconds_until_ready:.1f}s remaining")
-        if st.button("Reset Demo Credits", use_container_width=True):
-            limiter.reset("guest")
-            st.rerun()
+    st.info(f"Unlimited generation active • {backend_label}. Image analysis is free.")
 
 # Main Header
 st.title("Free Creations: AI Image Studio")
@@ -135,18 +102,10 @@ with tab_gen:
             ["Minimal Poster", "Vibrant Social", "Clean Corporate", "Illustration"],
         )
 
-        button_label = (
-            "Generate Image (Unlimited)"
-            if st.session_state.unlimited_mode
-            else "Generate Image (1 Credit)"
-        )
-        is_disabled = (not st.session_state.unlimited_mode) and (status.remaining <= 0)
-
         generate_clicked = st.button(
-            button_label,
+            "Generate Image",
             type="primary",
             use_container_width=True,
-            disabled=is_disabled,
         )
 
         if generate_clicked:
@@ -163,22 +122,14 @@ with tab_gen:
                     st.info("Loaded from session cache.")
                     st.rerun()
                 else:
-                    can_proceed = True
-                    if not st.session_state.unlimited_mode:
-                        allowed, reason = limiter.try_consume("guest", cost=1)
-                        if not allowed:
-                            st.warning(reason)
-                            can_proceed = False
-                    elif status.seconds_until_ready > 0:
+                    now = time.monotonic()
+                    elapsed = now - st.session_state.last_generation_ts
+                    if COOLDOWN_SECONDS > 0 and elapsed < COOLDOWN_SECONDS:
                         st.warning(
-                            f"Burst guard: wait {status.seconds_until_ready:.1f}s before another request."
+                            f"Please wait {COOLDOWN_SECONDS - elapsed:.1f}s before generating again."
                         )
-                        can_proceed = False
                     else:
-                        # Record timestamp for burst guard without capping total credits
-                        limiter._last_action_ts["guest"] = __import__("time").monotonic()
-
-                    if can_proceed:
+                        st.session_state.last_generation_ts = now
                         with st.spinner("Generating your visual..."):
                             try:
                                 img = generate_image(
@@ -193,8 +144,6 @@ with tab_gen:
                                 st.session_state.generations_count += 1
                                 st.rerun()
                             except (ValueError, ImageGenerationError) as exc:
-                                if not st.session_state.unlimited_mode:
-                                    limiter.refund("guest", amount=1)
                                 st.error(str(exc))
 
     with col2:
