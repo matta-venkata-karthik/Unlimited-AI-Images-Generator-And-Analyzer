@@ -20,7 +20,7 @@ from src.utils import compute_prompt_hash, image_to_bytes, sanitize_filename
 # Page config
 st.set_page_config(
     page_title="Free Creations | AI Image Generator & Analyzer",
-    page-icon="🎨",
+    page_icon="🎨",
     layout="wide",
 )
 
