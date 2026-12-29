@@ -105,7 +105,7 @@ with tab_gen:
         generate_clicked = st.button(
             "Generate Image",
             type="primary",
-            use_container_width=True,
+            width="stretch",
         )
 
         if generate_clicked:
@@ -150,13 +150,13 @@ with tab_gen:
         st.subheader("Preview & Export")
         if st.session_state.generated_image is not None:
             img = st.session_state.generated_image
-            st.image(img, use_container_width=True)
+            st.image(img, width="stretch")
             st.download_button(
                 label="Download PNG",
                 data=image_to_bytes(img, "PNG"),
                 file_name=f"{st.session_state.last_prompt}.png",
                 mime="image/png",
-                use_container_width=True,
+                width="stretch",
             )
         else:
             st.info("Your generated image will appear here.")
@@ -177,7 +177,7 @@ with tab_analyze:
         uploaded_img = Image.open(uploaded_file)
 
         with a_col1:
-            st.image(uploaded_img, caption="Uploaded Image", use_container_width=True)
+            st.image(uploaded_img, caption="Uploaded Image", width="stretch")
 
         with a_col2:
             st.subheader("Quality & Layout Report")
