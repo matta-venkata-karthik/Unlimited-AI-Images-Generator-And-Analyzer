@@ -94,8 +94,8 @@ def _wrap_for_width(
     current = words[0]
     for word in words[1:]:
         candidate = f"{current} {word}"
-        width = draw.textbbox((0, 0), candidate, font=font)[2] - draw.textbbox((0, 0), candidate, font=font)[0]
-        if width <= max_width:
+        bbox = draw.textbbox((0, 0), candidate, font=font)
+        if (bbox[2] - bbox[0]) <= max_width:
             current = candidate
         else:
             lines.append(current)
@@ -103,11 +103,10 @@ def _wrap_for_width(
 
     lines.append(current)
 
-    # Guard against any single long token exceeding max_width
     final_lines: list[str] = []
     for line in lines:
-        line_w = draw.textbbox((0, 0), line, font=font)[2] - draw.textbbox((0, 0), line, font=font)[0]
-        if line_w <= max_width:
+        bbox = draw.textbbox((0, 0), line, font=font)
+        if (bbox[2] - bbox[0]) <= max_width:
             final_lines.append(line)
         else:
             final_lines.extend(textwrap.wrap(line, width=28))
@@ -129,7 +128,6 @@ def generate_placeholder_image(
     margin = max(36, min(width, height) // 18)
     border_w = max(4, min(width, height) // 180)
 
-    # Outer frame & subtle inner card
     draw.rectangle(
         [margin, margin, width - margin, height - margin],
         outline=palette["accent"],
@@ -143,7 +141,6 @@ def generate_placeholder_image(
     inner_bottom = height - margin - pad
     content_width = max(120, inner_right - inner_left)
 
-    # Subtle geometric accent grid in the background
     step = max(80, min(width, height) // 10)
     grid_color = palette["panel"]
     for gx in range(inner_left + step, inner_right, step):
@@ -151,7 +148,6 @@ def generate_placeholder_image(
     for gy in range(inner_top + step, inner_bottom, step):
         draw.line([(inner_left, gy), (inner_right, gy)], fill=grid_color, width=1)
 
-    # Top accent bar
     bar_h = max(10, height // 120)
     draw.rectangle(
         [inner_left, inner_top, inner_left + int(content_width * 0.28), inner_top + bar_h],
@@ -161,4 +157,116 @@ def generate_placeholder_image(
     title_font = _load_font(max(26, min(width, height) // 22), bold=True)
     meta_font = _load_font(max(18, min(width, height) // 36), bold=False)
     body_font = _load_font(max(22, min(width, height) // 30), bold=False)
-    footer_font = _load_font(max
+    footer_font = _load_font(max(16, min(width, height) // 44), bold=False)
+
+    y = inner_top + bar_h + max(24, height // 40)
+    title_text = "FREE CREATIONS - LOCAL PREVIEW"
+    draw.text((inner_left, y), title_text, fill=palette["text"], font=title_font)
+    y += _text_height(draw, title_text, title_font) + max(14, height // 90)
+
+    meta_text = f"{width}x{height}  •  Style: {style}"
+    draw.text((inner_left, y), meta_text, fill=palette["accent"], font=meta_font)
+    y += _text_height(draw, meta_text, meta_font) + max(28, height // 36)
+
+    prompt_lines = _wrap_for_width(draw, prompt.strip(), body_font, content_width - 48)
+    line_h = _text_height(draw, "Ag", body_font) + max(10, height // 130)
+    max_lines = max(3, (inner_bottom - y - 140) // line_h)
+    visible_lines = prompt_lines[:max_lines]
+    if len(prompt_lines) > max_lines and visible_lines:
+        visible_lines[-1] = visible_lines[-1].rstrip(".") + "..."
+
+    box_h = len(visible_lines) * line_h + 48
+    draw.rounded_rectangle(
+        [inner_left, y, inner_right, y + box_h],
+        radius=max(12, min(width, height) // 60),
+        fill=palette["panel"],
+        outline=palette["accent"],
+        width=2,
+    )
+
+    py = y + 24
+    for line in visible_lines:
+        draw.text((inner_left + 24, py), line, fill=palette["muted"], font=body_font)
+        py += line_h
+
+    digest = hashlib.sha256(f"{prompt}|{width}x{height}|{style}".encode("utf-8")).hexdigest()[:8]
+    footer_text = f"Seed #{digest}  •  Add IMAGE_API_KEY & IMAGE_API_URL in Secrets for external AI output"
+    footer_lines = _wrap_for_width(draw, footer_text, footer_font, content_width)
+    fy = inner_bottom - (len(footer_lines) * (_text_height(draw, "Ag", footer_font) + 8))
+    for line in footer_lines:
+        draw.text((inner_left, fy), line, fill=palette["highlight"], font=footer_font)
+        fy += _text_height(draw, "Ag", footer_font) + 8
+
+    return img.convert("RGB")
+
+
+def _generate_via_api(
+    prompt: str,
+    size: SizeType,
+    style: str,
+    api_url: str,
+    api_key: str,
+    timeout: float = 45.0,
+) -> Image.Image:
+    width, height = size
+    payload = {
+        "prompt": f"{prompt} (style: {style})",
+        "size": f"{width}x{height}",
+        "n": 1,
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    response = requests.post(api_url, json=payload, headers=headers, timeout=timeout)
+    response.raise_for_status()
+    data = response.json()
+
+    items = data.get("data") or []
+    if not items:
+        raise ImageGenerationError("Image API returned no image items.")
+
+    first = items[0]
+    if "b64_json" in first and first["b64_json"]:
+        raw = base64.b64decode(first["b64_json"])
+        return Image.open(io.BytesIO(raw)).convert("RGB")
+
+    if "url" in first and first["url"]:
+        img_resp = requests.get(first["url"], timeout=timeout)
+        img_resp.raise_for_status()
+        return Image.open(io.BytesIO(img_resp.content)).convert("RGB")
+
+    raise ImageGenerationError("Image API response lacked both 'b64_json' and 'url'.")
+
+
+def generate_image(
+    prompt: str,
+    size: SizeType = (1080, 1080),
+    style: str = "Minimal Poster",
+    allow_fallback: bool = True,
+) -> Image.Image:
+    """Generate an image via configured API or fall back to the local preview renderer."""
+    cleaned = (prompt or "").strip()
+    if not cleaned:
+        raise ValueError("Prompt cannot be empty.")
+
+    width, height = size
+    if width <= 0 or height <= 0:
+        raise ValueError("Image dimensions must be positive integers.")
+
+    api_url = os.getenv("IMAGE_API_URL", "").strip()
+    api_key = os.getenv("IMAGE_API_KEY", "").strip()
+
+    if api_url and api_key:
+        try:
+            return _generate_via_api(cleaned, (width, height), style, api_url, api_key)
+        except Exception as exc:
+            if not allow_fallback:
+                raise ImageGenerationError(f"Image API generation failed: {exc}") from exc
+            return generate_placeholder_image(cleaned, (width, height), style=style)
+
+    if not allow_fallback:
+        raise ImageGenerationError("IMAGE_API_URL and IMAGE_API_KEY are not configured.")
+
+    return generate_placeholder_image(cleaned, (width, height), style=style)
