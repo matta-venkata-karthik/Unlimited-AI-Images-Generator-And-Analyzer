@@ -1,39 +1,8 @@
-# Byte-compiled / optimized / DLL files
+.streamlit/secrets.toml
+.env
 __pycache__/
-*.py[cod]
-*$py.class
-*.so
-
-# Virtual environments
+*.pyc
+.pytest_cache/
 .venv/
 venv/
-ENV/
-env/
-*.egg-info/
-dist/
-build/
-
-# Secrets & local environment config
-.env
-.env.*
-!.env.example
-
-# Streamlit local state & secrets
-.streamlit/secrets.toml
-
-# Testing & coverage
-.pytest_cache/
-.coverage
-htmlcov/
-
-# Generated / temporary media
-outputs/
-temp_images/
-*.tmp
-*.log
-
-# OS & editor artifacts
-.DS_Store
-Thumbs.db
-.vscode/
-.idea/
+*.png
