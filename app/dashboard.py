@@ -136,7 +136,7 @@ with tab_gen:
                                     prompt=cleaned_prompt,
                                     size=size,
                                     style=style_tag,
-                                    allow_fallback=True,
+                                    allow_fallback=False,
                                 )
                                 st.session_state.prompt_cache[cache_key] = img
                                 st.session_state.generated_image = img
