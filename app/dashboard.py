@@ -5,6 +5,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import streamlit as st
 from PIL import Image, ImageOps, ImageStat
@@ -14,7 +15,41 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from src.generator import STYLE_PALETTES, generate_image_with_source
+from src.generator import STYLE_PALETTES, generate_image
+
+try:
+    from src.generator import generate_image_with_source as _gen_with_source
+except ImportError:
+    _gen_with_source = None
+
+
+def generate_image_with_source(
+    prompt: str,
+    size: tuple[int, int] = (1080, 1080),
+    style: str = "Minimal Poster",
+    allow_fallback: bool = True,
+    use_free_tier: bool = True,
+) -> tuple[Image.Image, str, str | None]:
+    if _gen_with_source is not None:
+        return _gen_with_source(
+            prompt=prompt,
+            size=size,
+            style=style,
+            allow_fallback=allow_fallback,
+            use_free_tier=use_free_tier,
+        )
+    img = generate_image(
+        prompt=prompt,
+        size=size,
+        style=style,
+        allow_fallback=allow_fallback,
+    )
+    return (
+        img,
+        "Local Preview (compat shim)",
+        "src/generator.py on the deployed branch is missing generate_image_with_source; push the updated file and reboot.",
+    )
+
 
 PRESETS: dict[str, tuple[int, int]] = {
     "Instagram Post (1080x1080)": (1080, 1080),
@@ -50,7 +85,7 @@ def _image_to_png_bytes(img: Image.Image) -> bytes:
     return buf.getvalue()
 
 
-def _analyze_image_locally(img: Image.Image) -> dict[str, object]:
+def _analyze_image_locally(img: Image.Image) -> dict[str, Any]:
     rgb = img.convert("RGB")
     width, height = rgb.size
     ratio = width / max(height, 1)
@@ -104,11 +139,10 @@ def _analyze_image_locally(img: Image.Image) -> dict[str, object]:
 
 
 def _init_state() -> None:
-    defaults: dict[str, object] = {
+    defaults: dict[str, Any] = {
         "generated_image": None,
         "generated_source": "Local Preview",
         "generated_note": None,
-        "generated_filename": "free_creations_output.png",
         "session_count": 0,
         "last_gen_ts": 0.0,
         "prompt_cache": {},
@@ -147,6 +181,9 @@ def main() -> None:
             else "Free tier + local preview active (no quota cap). Image analysis is free."
         )
         st.info(mode_msg)
+
+        if _gen_with_source is None:
+            st.warning("Legacy src/generator.py detected; compat shim active.")
 
         use_free_tier = st.checkbox(
             "Try free no-key AI tier first",
@@ -280,7 +317,7 @@ def main() -> None:
                 st.write(f"**Average Color:** `{metrics['dominant_hex']}`")
 
                 st.markdown("**Layout & Quality Tips**")
-                for tip in metrics["tips"]:  # type: ignore[attr-defined]
+                for tip in metrics["tips"]:
                     st.write(f"- {tip}")
 
 
