@@ -203,4 +203,5 @@ def _analyze_image_locally(img: Image.Image) -> dict[str, Any]:
 
     closest_preset = min(
         PRESETS.items(),
-        key=lambda item
+        key=lambda item: abs((item[1][0] / item[1][1]) - ratio),
+    )[0]
