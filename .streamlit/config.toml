@@ -2,14 +2,8 @@
 base = "dark"
 primaryColor = "#60A5FA"
 backgroundColor = "#0F172A"
-secondaryBackgroundColor = "#182234"
-textColor = "#E2E8F0"
-font = "sans serif"
+secondaryBackgroundColor = "#1E293B"
+textColor = "#F8FAFC"
 
 [server]
-maxUploadSize = 25
-enableCORS = false
-enableXsrfProtection = true
-
-[browser]
-gatherUsageStats = false
+headless = true
