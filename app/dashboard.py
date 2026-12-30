@@ -1,214 +1,288 @@
 from __future__ import annotations
 
+import io
 import os
 import sys
 import time
 from pathlib import Path
 
 import streamlit as st
-from PIL import Image
+from PIL import Image, ImageOps, ImageStat
 
-# Ensure repo root is on sys.path for Streamlit Community Cloud imports
-ROOT_DIR = Path(__file__).resolve().parents[1]
+# Ensure repository root is importable on Streamlit Community Cloud
+ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from src.analyzer import ImageAnalysisError, analyze_image
-from src.generator import ImageGenerationError, generate_image
-from src.utils import compute_prompt_hash, image_to_bytes, sanitize_filename
+from src.generator import STYLE_PALETTES, generate_image_with_source
 
-# Page config
-st.set_page_config(
-    page_title="Free Creations | AI Image Generator & Analyzer",
-    page_icon="🎨",
-    layout="wide",
-)
-
-# Hydrate Streamlit secrets into os.environ if present (no-op locally if absent)
-for key in (
-    "IMAGE_API_KEY",
-    "IMAGE_API_URL",
-    "ANALYZER_API_KEY",
-    "ANALYZER_API_URL",
-    "COOLDOWN_SECONDS",
-):
-    if key not in os.environ:
-        try:
-            if key in st.secrets:
-                os.environ[key] = str(st.secrets[key])
-        except Exception:
-            pass
-
-COOLDOWN_SECONDS = float(os.getenv("COOLDOWN_SECONDS", "1.0"))
-
-if "generated_image" not in st.session_state:
-    st.session_state.generated_image = None
-if "last_prompt" not in st.session_state:
-    st.session_state.last_prompt = "free_creations_output"
-if "prompt_cache" not in st.session_state:
-    st.session_state.prompt_cache = {}
-if "generations_count" not in st.session_state:
-    st.session_state.generations_count = 0
-if "last_generation_ts" not in st.session_state:
-    st.session_state.last_generation_ts = 0.0
-
-SIZE_PRESETS = {
-    "Instagram Post (1080×1080)": (1080, 1080),
-    "Instagram Story / WhatsApp Status (1080×1920)": (1080, 1920),
-    "Campus Event Poster A4-ratio (1240×1754)": (1240, 1754),
-    "YouTube / Slide Thumbnail (1280×720)": (1280, 720),
+PRESETS: dict[str, tuple[int, int]] = {
+    "Instagram Post (1080x1080)": (1080, 1080),
+    "YouTube / Slide Thumbnail (1280x720)": (1280, 720),
+    "A4 Poster (1240x1754)": (1240, 1754),
+    "Story / Reel (1080x1920)": (1080, 1920),
 }
 
-has_external_gen_api = bool(
-    os.getenv("IMAGE_API_KEY", "").strip() and os.getenv("IMAGE_API_URL", "").strip()
-)
+STYLES: list[str] = list(STYLE_PALETTES.keys())
 
-# Sidebar
-with st.sidebar:
-    st.title("🎨 Free Creations")
-    st.caption("AI Image Generator & Analyzer • CSD 3rd Year")
-    st.divider()
-    st.metric("Generation Quota", "∞ Unlimited")
-    st.caption(f"Images generated this session: {st.session_state.generations_count}")
-    backend_label = (
-        "External API (subject to provider rate limits)"
-        if has_external_gen_api
-        else "Local Preview (no quota cap)"
+
+def _hydrate_secrets_to_env() -> None:
+    """Copy Streamlit secrets into os.environ when present."""
+    for key in (
+        "IMAGE_API_URL",
+        "IMAGE_API_KEY",
+        "IMAGE_MODEL",
+        "ANALYZER_API_URL",
+        "ANALYZER_API_KEY",
+        "COOLDOWN_SECONDS",
+    ):
+        if key not in os.environ:
+            try:
+                if key in st.secrets:
+                    os.environ[key] = str(st.secrets[key])
+            except Exception:
+                pass
+
+
+def _image_to_png_bytes(img: Image.Image) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _analyze_image_locally(img: Image.Image) -> dict[str, object]:
+    rgb = img.convert("RGB")
+    width, height = rgb.size
+    ratio = width / max(height, 1)
+
+    if abs(ratio - 1.0) < 0.08:
+        orientation = "Square"
+    elif ratio > 1.0:
+        orientation = "Landscape"
+    else:
+        orientation = "Portrait"
+
+    gray = ImageOps.grayscale(rgb)
+    stat_gray = ImageStat.Stat(gray)
+    brightness_pct = round((stat_gray.mean[0] / 255.0) * 100, 1)
+    contrast_pct = round((stat_gray.stddev[0] / 128.0) * 100, 1)
+
+    thumb = rgb.resize((64, 64), Image.Resampling.BILINEAR)
+    pixels = list(thumb.getdata())
+    avg_r = sum(p[0] for p in pixels) // len(pixels)
+    avg_g = sum(p[1] for p in pixels) // len(pixels)
+    avg_b = sum(p[2] for p in pixels) // len(pixels)
+    dominant_hex = f"#{avg_r:02X}{avg_g:02X}{avg_b:02X}"
+
+    tips: list[str] = []
+    if min(width, height) < 720:
+        tips.append("Resolution is below 720p on the shortest edge; consider upscaling for posters.")
+    if brightness_pct < 25:
+        tips.append("Image is quite dark; use bright accent text or light badges for readability.")
+    elif brightness_pct > 82:
+        tips.append("Image is very bright; dark typography will have stronger contrast.")
+    if contrast_pct < 25:
+        tips.append("Low tonal contrast; add a subtle card backing behind headlines.")
+    if not tips:
+        tips.append("Balanced resolution, brightness, and contrast for social or campus poster use.")
+
+    closest_preset = min(
+        PRESETS.items(),
+        key=lambda item: abs((item[1][0] / item[1][1]) - ratio),
+    )[0]
+
+    return {
+        "dimensions": f"{width}x{height}",
+        "aspect_ratio": f"{ratio:.2f}:1",
+        "orientation": orientation,
+        "closest_preset": closest_preset,
+        "brightness_pct": brightness_pct,
+        "contrast_pct": contrast_pct,
+        "dominant_hex": dominant_hex,
+        "tips": tips,
+    }
+
+
+def _init_state() -> None:
+    defaults: dict[str, object] = {
+        "generated_image": None,
+        "generated_source": "Local Preview",
+        "generated_note": None,
+        "generated_filename": "free_creations_output.png",
+        "session_count": 0,
+        "last_gen_ts": 0.0,
+        "prompt_cache": {},
+    }
+    for key, val in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = val
+
+
+def main() -> None:
+    st.set_page_config(
+        page_title="Free Creations: AI Image Studio",
+        page_icon="🎨",
+        layout="wide",
     )
-    st.info(f"Unlimited generation active • {backend_label}. Image analysis is free.")
+    _hydrate_secrets_to_env()
+    _init_state()
 
-# Main Header
-st.title("Free Creations: AI Image Studio")
-st.write(
-    "Create unlimited campus posters & social visuals, then check resolution, brightness, "
-    "contrast, and layout—all in one place."
-)
+    has_external_api = bool(
+        os.getenv("IMAGE_API_URL", "").strip() and os.getenv("IMAGE_API_KEY", "").strip()
+    )
+    cooldown_sec = float(os.getenv("COOLDOWN_SECONDS", "1.0") or "1.0")
 
-tab_gen, tab_analyze = st.tabs(["✨ Generate Image", "🔍 Analyze Image"])
+    # Sidebar
+    with st.sidebar:
+        st.markdown("## 🎨 Free Creations")
+        st.caption("AI Image Generator & Analyzer • CSD 3rd Year")
+        st.divider()
+        st.caption("Generation Quota")
+        st.markdown("# ∞ Unlimited")
+        st.write(f"Images generated this session: {st.session_state.session_count}")
 
-# --- TAB 1: GENERATE ---
-with tab_gen:
-    col1, col2 = st.columns([1, 1], gap="large")
-
-    with col1:
-        prompt = st.text_area(
-            "Describe your image or poster",
-            placeholder="e.g., Modern tech fest poster for NRI University, blue and gold theme, minimal geometric background",
-            height=130,
+        mode_msg = (
+            "External API configured (with free/local fallback). Image analysis is free."
+            if has_external_api
+            else "Free tier + local preview active (no quota cap). Image analysis is free."
         )
-        preset_name = st.selectbox("Choose Format Preset", list(SIZE_PRESETS.keys()))
-        style_tag = st.selectbox(
-            "Visual Style",
-            ["Minimal Poster", "Vibrant Social", "Clean Corporate", "Illustration"],
+        st.info(mode_msg)
+
+        use_free_tier = st.checkbox(
+            "Try free no-key AI tier first",
+            value=True,
+            help="Attempts Pollinations when no API key is set (or if external API fails), then falls back to local preview.",
+        )
+        allow_fallback = st.checkbox(
+            "Allow local preview fallback",
+            value=True,
+            help="Disable only when debugging API errors directly.",
         )
 
-        generate_clicked = st.button(
-            "Generate Image",
-            type="primary",
-            width="stretch",
-        )
+    # Header
+    st.title("Free Creations: AI Image Studio")
+    st.caption(
+        "Create unlimited campus posters & social visuals, then check resolution, "
+        "brightness, contrast, and layout—all in one place."
+    )
 
-        if generate_clicked:
-            cleaned_prompt = prompt.strip()
-            if not cleaned_prompt:
-                st.warning("Please enter a prompt first.")
-            else:
-                size = SIZE_PRESETS[preset_name]
-                cache_key = compute_prompt_hash(cleaned_prompt, size, style_tag)
+    tab_gen, tab_analyze = st.tabs(["✨ Generate Image", "🔍 Analyze Image"])
 
-                if cache_key in st.session_state.prompt_cache:
-                    st.session_state.generated_image = st.session_state.prompt_cache[cache_key]
-                    st.session_state.last_prompt = sanitize_filename(cleaned_prompt)
-                    st.info("Loaded from session cache.")
+    with tab_gen:
+        col_form, col_preview = st.columns([1.15, 1.0], gap="large")
+
+        with col_form:
+            prompt = st.text_area(
+                "Describe your image or poster",
+                value="generate a cat",
+                height=130,
+                placeholder="e.g., Minimalist tech fest poster with navy and gold accents",
+            )
+            preset_label = st.selectbox("Choose Format Preset", list(PRESETS.keys()))
+            style_label = st.selectbox("Visual Style", STYLES)
+
+            btn_col, clear_col = st.columns([3, 1])
+            with btn_col:
+                generate_clicked = st.button("Generate Image", type="primary", width="stretch")
+            with clear_col:
+                if st.button("Clear Cache", width="stretch"):
+                    st.session_state.prompt_cache.clear()
+                    st.session_state.generated_image = None
+                    st.session_state.generated_note = None
                     st.rerun()
+
+            if generate_clicked:
+                cleaned = prompt.strip()
+                if not cleaned:
+                    st.error("Please enter a prompt before generating.")
                 else:
                     now = time.monotonic()
-                    elapsed = now - st.session_state.last_generation_ts
-                    if COOLDOWN_SECONDS > 0 and elapsed < COOLDOWN_SECONDS:
-                        st.warning(
-                            f"Please wait {COOLDOWN_SECONDS - elapsed:.1f}s before generating again."
-                        )
+                    elapsed = now - float(st.session_state.last_gen_ts)
+                    if elapsed < cooldown_sec:
+                        st.warning(f"Please wait {cooldown_sec - elapsed:.1f}s before the next request.")
                     else:
-                        st.session_state.last_generation_ts = now
-                        with st.spinner("Generating your visual..."):
-                            try:
-                                img = generate_image(
-                                    prompt=cleaned_prompt,
-                                    size=size,
-                                    style=style_tag,
-                                    allow_fallback=True,
-                                )
-                                st.session_state.prompt_cache[cache_key] = img
-                                st.session_state.generated_image = img
-                                st.session_state.last_prompt = sanitize_filename(cleaned_prompt)
-                                st.session_state.generations_count += 1
-                                st.rerun()
-                            except (ValueError, ImageGenerationError) as exc:
-                                st.error(str(exc))
+                        size = PRESETS[preset_label]
+                        cache_key = (cleaned, size, style_label, use_free_tier, allow_fallback)
 
-    with col2:
-        st.subheader("Preview & Export")
-        if st.session_state.generated_image is not None:
-            img = st.session_state.generated_image
-            st.image(img, width="stretch")
-            st.download_button(
-                label="Download PNG",
-                data=image_to_bytes(img, "PNG"),
-                file_name=f"{st.session_state.last_prompt}.png",
-                mime="image/png",
-                width="stretch",
-            )
-        else:
-            st.info("Your generated image will appear here.")
+                        if cache_key in st.session_state.prompt_cache:
+                            img, source_label, note = st.session_state.prompt_cache[cache_key]
+                            st.session_state.generated_image = img
+                            st.session_state.generated_source = f"{source_label} (cached)"
+                            st.session_state.generated_note = note
+                        else:
+                            with st.spinner("Generating image..."):
+                                try:
+                                    img, source_label, note = generate_image_with_source(
+                                        prompt=cleaned,
+                                        size=size,
+                                        style=style_label,
+                                        allow_fallback=allow_fallback,
+                                        use_free_tier=use_free_tier,
+                                    )
+                                    st.session_state.prompt_cache[cache_key] = (img, source_label, note)
+                                    st.session_state.generated_image = img
+                                    st.session_state.generated_source = source_label
+                                    st.session_state.generated_note = note
+                                    st.session_state.session_count += 1
+                                    st.session_state.last_gen_ts = time.monotonic()
+                                except Exception as exc:
+                                    st.error(f"Generation failed: {exc}")
 
-# --- TAB 2: ANALYZE ---
-with tab_analyze:
-    uploaded_file = st.file_uploader(
-        "Upload an image or poster to analyze",
-        type=["png", "jpg", "jpeg", "webp"],
-    )
-    use_vision = st.checkbox(
-        "Include Vision API critique (if configured in Secrets)",
-        value=False,
-    )
+        with col_preview:
+            st.subheader("Preview & Export")
+            img_out: Image.Image | None = st.session_state.generated_image
+            if img_out is None:
+                st.info("Your generated image will appear here.")
+            else:
+                st.image(img_out, width="stretch")
+                st.caption(f"Source: {st.session_state.generated_source}")
+                if st.session_state.generated_note:
+                    st.warning(st.session_state.generated_note)
 
-    if uploaded_file is not None:
-        a_col1, a_col2 = st.columns([1, 1], gap="large")
-        uploaded_img = Image.open(uploaded_file)
+                safe_slug = "".join(c if c.isalnum() else "_" for c in prompt.strip().lower()).strip("_")
+                filename = f"{safe_slug or 'free_creations'}.png"
+                st.download_button(
+                    label="Download PNG",
+                    data=_image_to_png_bytes(img_out),
+                    file_name=filename,
+                    mime="image/png",
+                    width="stretch",
+                )
 
-        with a_col1:
-            st.image(uploaded_img, caption="Uploaded Image", width="stretch")
-
-        with a_col2:
-            st.subheader("Quality & Layout Report")
-            try:
-                report = analyze_image(uploaded_img, use_vision_api=use_vision)
-            except (ValueError, ImageAnalysisError) as exc:
-                st.error(str(exc))
-                st.stop()
-
-            m1, m2, m3 = st.columns(3)
-            m1.metric("Dimensions", f"{report.width} × {report.height}")
-            m2.metric("Aspect Ratio", report.aspect_ratio)
-            m3.metric("Orientation", report.orientation)
-
-            m4, m5, m6 = st.columns(3)
-            m4.metric("Brightness", f"{report.brightness} / 255")
-            m5.metric("Contrast", report.contrast)
-            m6.metric("Format", report.format)
-
-            r, g, b = report.dominant_rgb
-            st.caption(f"Preset Match: {report.preset_match} • Dominant RGB: ({r}, {g}, {b})")
-
-            st.markdown("**Actionable Feedback**")
-            for tip in report.tips:
-                st.write(f"- {tip}")
-
-            if report.vision_summary:
-                st.markdown("**Vision API Summary**")
-                st.write(report.vision_summary)
-    else:
-        st.info(
-            "Upload a PNG, JPG, or WEBP file to inspect its dimensions, aspect ratio, "
-            "brightness, contrast, and layout tips."
+    with tab_analyze:
+        st.subheader("Zero-Cost Local Image Breakdown")
+        uploaded = st.file_uploader(
+            "Upload an image (PNG, JPG, WEBP)",
+            type=["png", "jpg", "jpeg", "webp"],
         )
+        target_img: Image.Image | None = None
+        if uploaded is not None:
+            target_img = Image.open(uploaded)
+        elif st.session_state.generated_image is not None:
+            if st.checkbox("Analyze latest generated image", value=True):
+                target_img = st.session_state.generated_image
+
+        if target_img is None:
+            st.info("Upload an image or generate one first to inspect its metrics.")
+        else:
+            left, right = st.columns([1.0, 1.2], gap="large")
+            with left:
+                st.image(target_img, width="stretch")
+            with right:
+                metrics = _analyze_image_locally(target_img)
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Dimensions", str(metrics["dimensions"]))
+                m2.metric("Brightness", f"{metrics['brightness_pct']}%")
+                m3.metric("Contrast", f"{metrics['contrast_pct']}%")
+
+                st.write(f"**Orientation:** {metrics['orientation']} ({metrics['aspect_ratio']})")
+                st.write(f"**Closest Preset:** {metrics['closest_preset']}")
+                st.write(f"**Average Color:** `{metrics['dominant_hex']}`")
+
+                st.markdown("**Layout & Quality Tips**")
+                for tip in metrics["tips"]:  # type: ignore[attr-defined]
+                    st.write(f"- {tip}")
+
+
+if __name__ == "__main__":
+    main()
